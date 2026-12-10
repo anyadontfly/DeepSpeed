@@ -665,8 +665,8 @@ class HybridEngineRollout(RolloutEngine):
             prompt_attn = request.prompt_attention_mask
 
         # The injected decode-attention kernel attends every cached slot up
-        # to write_pos unconditionally, so padded prompts must ride the SDPA
-        # path (which masks pad positions natively). One host sync per
+        # to write_pos unconditionally, so on the eager path padded prompts
+        # must ride SDPA (which masks pad positions natively). One host sync per
         # generate call; the decode loop itself stays sync-free.
         module._ki_prompt_padded = bool((prompt_attn == 0).any().item())
 
@@ -709,19 +709,25 @@ class HybridEngineRollout(RolloutEngine):
                     raise RuntimeError("Shared prefill does not support graph capture")
                 self.engine.prepare_shared_prefill(B, n, prompt_len)
                 shared_prefill_handles = self._register_shared_prefill_hooks(module, B, n)
-            # Padded prompts fall back to module.generate ONLY when our
-            # kernels cannot honor the mask: hybrid prefill feeds GDN a
-            # None mask (pad positions corrupt conv-state init), and the
-            # injected segKI decode kernels attend every cached slot
-            # unconditionally. Standard graph users keep master's padded
-            # behavior — the mask flows through prefill and the decode
-            # static_attn buffer.
+            # The graph path decodes padded hybrid and segKI batches compacted, so their prompts hold no pad
+            # token. HF without padding-aware repetition penalty would penalize the pad token too; only
+            # module.generate reproduces that.
             # mock modules in tests carry no config — default to standard
             _cfg = getattr(module, "config", None)
             layer_types = getattr(getattr(_cfg, "text_config", _cfg), "layer_types", None) or []
-            needs_pad_fallback = module._ki_prompt_padded and ("linear_attention" in layer_types or self.use_segki)
+            compact = "linear_attention" in layer_types or self.use_segki
+            needs_pad_fallback = (module._ki_prompt_padded and compact and self._repetition_penalty(module) != 1.0
+                                  and not self._repetition_penalty_ignores_padding())
+            if use_graph_capture and needs_pad_fallback:
+                logger.warning_once("HybridEngineRollout: padded prompts with a repetition penalty need "
+                                    "padding-aware Hugging Face generation on the graph path; falling back to "
+                                    "eager generation.")
             log_probs = None
             if use_graph_capture and not needs_pad_fallback:
+                # The compacted layout holds no pad slot, so segKI's decode attention needs no padding guard.
+                # The flag is read when the graph is captured; keeping it False lets padded and unpadded batches
+                # share one graph.
+                module._ki_prompt_padded = False
                 output_ids, log_probs = self._generate_graph(prompt_ids, prompt_attn, max_new_tokens, module, device,
                                                              sampling)
             else:
