@@ -2198,6 +2198,23 @@ class HybridEngineRollout(RolloutEngine):
         position_ids = attention_mask.long().cumsum(dim=-1) - 1
         return position_ids.masked_fill(attention_mask == 0, 1)
 
+    @staticmethod
+    def _compact_layout(prompt_attn):
+        """Return each row's prompt length and, per compacted slot, the left-padded column it comes from.
+
+        The compacted layout moves row ``i``'s ``lengths[i]`` real tokens to slots ``0..lengths[i]-1``.
+        Slots from ``lengths[i]`` on read a real token too, but are masked and then overwritten by decoding.
+        """
+        prompt_len = prompt_attn.shape[1]
+        lengths = prompt_attn.long().sum(dim=1)
+        # A row with no prompt token has no last-token logits to start decoding from.
+        if bool((lengths == 0).any()):
+            raise ValueError("Every prompt must have at least one token")
+        pad = prompt_len - lengths
+        columns = torch.arange(prompt_len, device=prompt_attn.device)
+        src_index = (columns + pad[:, None]).clamp_max(prompt_len - 1)
+        return lengths, src_index
+
     def _eos_token_ids(self):
         """Every id that ends a response: the tokenizer's EOS id, then those in the model's generation config.
 
@@ -2505,10 +2522,13 @@ class HybridEngineRollout(RolloutEngine):
         first_selector = _TokenSelector(sampling, repetition_penalty, batch_size, self.return_log_probs)
         select_next_tokens = _TokenSelector(sampling, return_log_probs=self.return_log_probs)
 
-        # Hybrid models take a per-type mask dict (GDN must see None; a 2D
-        # mask corrupts its conv-state init); standard models take a tensor.
         is_hybrid = "linear_attention" in (getattr(getattr(module.config, "text_config", module.config), "layer_types",
                                                    None) or [])
+        # GDN layers carry no per-slot cache to mask and segKI's decode attention ignores the mask, so these
+        # batches decode in a compacted layout: row i holds its own tokens in slots 0..len_i-1 and decodes from
+        # len_i. Other models keep the left-padded layout and mask the pad slots.
+        compact = is_hybrid or self.use_segki
+        layout = self._compact_layout(prompt_attn) if compact else None
         # The b=1 step kernel picks the greedy token without a repetition penalty and leaves
         # no logits to record log-probs from; every other decode setup picks it with
         # PyTorch ops inside the graph.
@@ -2518,17 +2538,23 @@ class HybridEngineRollout(RolloutEngine):
                                              use_step_kernel, sampling, repetition_penalty, eos_ids)
         use_step_kernel = self._normalize_use_step_kernel(use_step_kernel, state.cache)
 
+        # The mask keeps pad tokens out of the GDN states, and its positions give each row's keys the RoPE of its
+        # own positions, which the compacted decode continues from.
+        prefill_position_kwargs = {}
+        if compact:
+            prefill_position_kwargs["position_ids"] = self._prefill_position_ids(prompt_attn)
+
         def run_prefill(cache):
-            prefill_mask = {"full_attention": None, "linear_attention": None} if is_hybrid else prompt_attn
             return module(
                 prompt_ids,
-                attention_mask=prefill_mask,
+                attention_mask=prompt_attn,
                 past_key_values=cache,
                 use_cache=True,
                 # explicit position tensors: HF derives them from the cache
                 # otherwise, which D2H-syncs and aborts stream capture on some
                 # model/cache combinations (reproduced with LLaMA + StaticCache)
                 cache_position=torch.arange(prompt_len, device=device),
+                **prefill_position_kwargs,
                 **self._last_logits_kwargs(module),
             )
 
@@ -2580,34 +2606,56 @@ class HybridEngineRollout(RolloutEngine):
             if not ds_layer.is_initialized:
                 # Size each layer from the model's local (e.g. AutoTP-sharded) KV tensors.
                 ds_layer.lazy_initialization(hf_keys, hf_values)
-            ds_layer.keys[:, :, :prompt_len, :].copy_(hf_keys[:, :, :prompt_len, :])
-            ds_layer.values[:, :, :prompt_len, :].copy_(hf_values[:, :, :prompt_len, :])
+            hf_keys = hf_keys[:, :, :prompt_len, :]
+            hf_values = hf_values[:, :, :prompt_len, :]
+            if layout is not None:
+                _, src_index = layout
+                kv_index = src_index[:, None, :, None].expand(-1, hf_keys.shape[1], -1, hf_keys.shape[3])
+                hf_keys = hf_keys.gather(2, kv_index)
+                hf_values = hf_values.gather(2, kv_index)
+            ds_layer.keys[:, :, :prompt_len, :].copy_(hf_keys)
+            ds_layer.values[:, :, :prompt_len, :].copy_(hf_values)
 
         # Prompt tokens the repetition penalty counts, as _TokenSelector.start does.
         penalized_prompt = prompt_attn.bool() if self._repetition_penalty_ignores_padding() else True
 
+        # Where each row's first generated token goes; the response is read back from there.
+        if layout is None:
+            response_start = torch.full((batch_size, ), prompt_len, dtype=torch.long, device=device)
+        else:
+            response_start = layout[0]
+        first_slot = response_start.unsqueeze(1)
+
         def load_decode_inputs():
-            state.write_position.fill_(prompt_len)
+            state.write_position.copy_(response_start)
             state.static_input.copy_(next_token)
             static_attn = state.static_attention
-            static_attn.zero_()
-            static_attn[:, :, :, :prompt_len] = prompt_attn.unsqueeze(1).unsqueeze(1).bool()
-            static_attn[:, :, :, prompt_len] = True
             token_buffer = state.token_buffer
             token_buffer.zero_()
-            token_buffer[:, :prompt_len] = prompt_ids
-            token_buffer[:, prompt_len] = next_token.view(-1)  # first generated token per row
             penalized = state.penalized_tokens
-            penalized.zero_()
-            penalized[:, :prompt_len] = penalized_prompt
-            penalized[:, prompt_len] = True
+            if layout is None:
+                static_attn.zero_()
+                static_attn[:, :, :, :prompt_len] = prompt_attn.unsqueeze(1).unsqueeze(1).bool()
+                static_attn[:, :, :, prompt_len] = True
+                token_buffer[:, :prompt_len] = prompt_ids
+                penalized.zero_()
+                penalized[:, :prompt_len] = penalized_prompt
+                penalized[:, prompt_len] = True
+            else:
+                # Compacted rows hold no pad tokens: every slot up to the first generated token is real.
+                _, src_index = layout
+                revealed = torch.arange(max_len, device=device) <= first_slot
+                static_attn.copy_(revealed.view(static_attn.shape))
+                token_buffer[:, :prompt_len] = prompt_ids.gather(1, src_index)
+                penalized.copy_(revealed)
+            token_buffer.scatter_(1, first_slot, next_token)  # first generated token per row
             if eos_ids is None:
                 state.finished.zero_()
             else:
                 state.finished.copy_(torch.isin(next_token, eos_ids).reshape(batch_size))
             if state.log_probs is not None:
                 state.log_probs.zero_()
-                state.log_probs[:, prompt_len] = first_log_probs.view(-1)
+                state.log_probs.scatter_(1, first_slot, first_log_probs.view(batch_size, 1).float())
 
         load_decode_inputs()
         if state.graph is None:
@@ -2636,16 +2684,18 @@ class HybridEngineRollout(RolloutEngine):
             get_accelerator().replay_graph(state.graph)
             generated_len += 1
 
-        output_len = generated_len
+        # Read each row's response from its own start, back into the caller's left-padded layout.
+        response_index = first_slot + torch.arange(generated_len - prompt_len, device=device)
+        response = state.token_buffer.gather(1, response_index)
         if eos_ids is not None and generated_len > prompt_len + 1 and bool(state.finished.all()):
             # Like generate(), end at the step where the last row produced EOS; the
             # periodic check may have replayed a few steps past it. The caller pads
             # each row after its own first EOS.
-            response = state.token_buffer[:, prompt_len:generated_len]
             first_eos = torch.isin(response, eos_ids).int().argmax(dim=1)
-            output_len = prompt_len + int(first_eos.max()) + 1
-        log_probs = state.log_probs[:, prompt_len:output_len].clone() if state.log_probs is not None else None
-        return state.token_buffer[:, :output_len].clone(), log_probs
+            response_index = response_index[:, :int(first_eos.max()) + 1]
+            response = response[:, :response_index.shape[1]]
+        log_probs = state.log_probs.gather(1, response_index) if state.log_probs is not None else None
+        return torch.cat([prompt_ids, response], dim=1), log_probs
 
     @staticmethod
     def _prepare_decode_replay(state):
