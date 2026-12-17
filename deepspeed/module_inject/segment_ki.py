@@ -504,9 +504,13 @@ def _bypass_parity_ok(query, key, value, kw):
                                                              output_final_state=True,
                                                              **common)
             slot = h0.clone()
-            o_b, _ = _fla_recurrent_inplace(query, key, value, initial_state=slot, **common)
-        ok = (torch.allclose(o_b.float(), o_ref.float(), atol=1e-2, rtol=1e-2)
-              and torch.allclose(slot.float(), ht_ref.float(), atol=1e-2, rtol=1e-2))
+            # A launch with the wrong grid skips elements instead of failing.
+            # NaN marks the ones it never wrote, and the comparison is exact
+            # (same kernel, same inputs) because an absolute tolerance accepts
+            # skipped elements whenever the activations are small.
+            o_b = torch.full(value.shape, float("nan"), dtype=value.dtype, device=value.device)
+            _fla_recurrent_inplace(query, key, value, initial_state=slot, out=o_b, **common)
+        ok = torch.equal(o_b, o_ref) and torch.equal(slot, ht_ref)
         if not ok:
             logging.getLogger(__name__).warning(
                 "segKI FLA recurrent bypass disabled: parity probe failed on this FLA build; using the wrapper")
@@ -515,7 +519,7 @@ def _bypass_parity_ok(query, key, value, kw):
         return False
 
 
-def _fla_recurrent_inplace(query, key, value, **kw):
+def _fla_recurrent_inplace(query, key, value, out=None, **kw):
     """FLA's fused recurrent with the final state written in place.
 
     Mirrors fla.ops.gated_delta_rule.fused_recurrent's forward wrapper —
@@ -542,7 +546,7 @@ def _fla_recurrent_inplace(query, key, value, **kw):
     B, T, H, K = k.shape
     V = v.shape[-1]
     HV = v.shape[2]
-    o = torch.empty_like(v)
+    o = torch.empty_like(v) if out is None else out
     BK = triton.next_power_of_2(K)
     # the outer (bypassed) wrapper computes this default; the Triton
     # kernel cannot branch on a None host value

@@ -1574,3 +1574,32 @@ class TestAmpereGlueReferences:
             qr, kr = ref_repeat_qk(q, k, ratio)
             torch.testing.assert_close(qo.float(), qr.float(), atol=0, rtol=0)
             torch.testing.assert_close(ko.float(), kr.float(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows_written, expected", [(4, True), (1, False)])
+def test_gdn_bypass_probe_rejects_unwritten_rows(monkeypatch, rows_written, expected):
+    """A direct launch that skips rows must fail the probe even when every value is below 1e-2."""
+    import sys
+    from types import SimpleNamespace
+
+    from deepspeed.module_inject import segment_ki
+
+    value = torch.full((4, 1, 2, 8), 1e-4)
+    h0 = torch.full((4, 2, 8, 8), 1e-4)
+
+    def wrapper(query, key, value, initial_state, **kwargs):
+        return value * 2, initial_state * 2
+
+    def direct(query, key, value, initial_state, out=None, **kwargs):
+        # zeros stand in for whatever torch.empty hands back
+        out = torch.zeros_like(value) if out is None else out
+        out[:rows_written] = value[:rows_written] * 2
+        initial_state[:rows_written] *= 2
+        return out, None
+
+    monkeypatch.setitem(sys.modules, "fla", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fla.ops", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fla.ops.gated_delta_rule",
+                        SimpleNamespace(fused_recurrent_gated_delta_rule=wrapper))
+    monkeypatch.setattr(segment_ki, "_fla_recurrent_inplace", direct)
+    assert segment_ki._bypass_parity_ok(value, value, value, {"initial_state": h0}) is expected
