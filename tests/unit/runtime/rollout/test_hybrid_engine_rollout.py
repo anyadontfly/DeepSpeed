@@ -4217,3 +4217,207 @@ def test_zero3_stopping_counts_each_rows_budget():
 
     assert criterion(torch.ones((2, 3), dtype=torch.long), None) is False
     assert criterion(torch.ones((2, 5), dtype=torch.long), None) is True
+
+
+# -- left-padded batches on the static graph ---------------------------
+
+
+def _tiny_qwen3_5(device, dtype, layer_types=None):
+    """A random Qwen3.5 model, by default hybrid: GDN (linear-attention) layers between full-attention layers."""
+    modeling = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    torch.manual_seed(0)
+    config = Qwen3_5TextConfig(vocab_size=128,
+                               hidden_size=128,
+                               intermediate_size=256,
+                               num_hidden_layers=4,
+                               layer_types=layer_types or ["linear_attention", "full_attention"] * 2,
+                               num_attention_heads=4,
+                               num_key_value_heads=2,
+                               head_dim=64,
+                               linear_num_key_heads=2,
+                               linear_num_value_heads=4,
+                               linear_key_head_dim=32,
+                               linear_value_head_dim=32)
+    config._attn_implementation = "sdpa"
+    return modeling.Qwen3_5ForCausalLM(config).to(device, dtype).eval()
+
+
+def _left_pad(prompts, device):
+    width = max(len(prompt) for prompt in prompts)
+    prompt_ids = torch.zeros(len(prompts), width, dtype=torch.long, device=device)
+    prompt_attn = torch.zeros_like(prompt_ids)
+    for row, prompt in enumerate(prompts):
+        prompt_ids[row, width - len(prompt):] = torch.tensor(prompt, device=device)
+        prompt_attn[row, width - len(prompt):] = 1
+    return prompt_ids, prompt_attn
+
+
+def _graph_only_rollout(model, use_segki, eos_token_id=-1):
+    """A graph rollout whose model cannot fall back to generate(); an EOS id of -1 is never generated."""
+    rollout = HybridEngineRollout(
+        SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=eos_token_id),
+        HybridEngineRolloutConfig(use_graph_capture=True, use_segki=use_segki, return_log_probs=True))
+
+    def no_generate(*args, **kwargs):
+        raise AssertionError("expected the graph path, not generate()")
+
+    model.generate = no_generate
+    return rollout
+
+
+def _solo_greedy(model, prompt, max_new_tokens):
+    """The oracle: HF generate over the row alone, unpadded."""
+    alone = torch.tensor([prompt], device=next(model.parameters()).device)
+    output = type(model).generate(model, alone, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=0)
+    return output[0, len(prompt):].tolist()
+
+
+def _assert_log_probs_match_solo(model, prompts, output, temperature):
+    """The oracle: a plain forward over each row alone, unpadded, scored the way training scores it."""
+    atol = 1e-3 if model.dtype == torch.float32 else 5e-2
+    width = max(len(prompt) for prompt in prompts)
+    for row, prompt in enumerate(prompts):
+        response = output.input_ids[row, width:]
+        sequence = torch.cat((torch.tensor(prompt, device=response.device), response)).unsqueeze(0)
+        logits = model(sequence).logits[0, len(prompt) - 1:-1].float()
+        expected = torch.log_softmax(logits / temperature, dim=-1).gather(1, response.unsqueeze(1)).squeeze(1)
+        torch.testing.assert_close(output.rollout_log_probs[row], expected, atol=atol, rtol=0)
+
+
+def _require_graph_accelerator():
+    accelerator = get_accelerator()
+    if not accelerator.is_available() or accelerator.create_graph() is None:
+        pytest.skip("graph capture is required for graph decode coverage")
+    return torch.device(accelerator.device_name())
+
+
+@pytest.mark.parametrize("dtype, use_segki", [(torch.float32, False), (torch.bfloat16, True)])
+@pytest.mark.parametrize("layer_types", [None, ["full_attention"] * 4], ids=["hybrid", "full_attention"])
+def test_graph_capture_decodes_left_padded_rows_as_if_alone(dtype, use_segki, layer_types):
+    """GDN layers cannot skip pad tokens and segKI's decode attention ignores the mask, so the graph path must
+    decode a left-padded row as it would alone and unpadded: same sampled-token log-probs and, in fp32 at
+    temperature 0, the same tokens."""
+    device = _require_graph_accelerator()
+    model = _tiny_qwen3_5(device, dtype, layer_types)
+    rollout = _graph_only_rollout(model, use_segki)
+    torch.manual_seed(1)
+    prompts = [torch.randint(1, 128, (length, )).tolist() for length in (9, 5, 7, 9, 1)]
+    prompt_ids, prompt_attn = _left_pad(prompts, device)
+    width, max_new_tokens, temperature = prompt_ids.shape[1], 6, 0.8
+    request = RolloutRequest(prompt_ids, prompt_attn)
+
+    with torch.no_grad():
+        sampled = rollout.generate(request, SamplingConfig(max_new_tokens=max_new_tokens, temperature=temperature))
+        # A failed kernel install falls back to the mask-aware forward, which would pass without exercising the
+        # kernel on rows whose write positions differ.
+        if use_segki:
+            assert any(getattr(layer, "_ki_attn_op", None) is not None for layer in model.modules())
+        assert torch.equal(sampled.input_ids[:, :width], prompt_ids)
+        _assert_log_probs_match_solo(model, prompts, sampled, temperature)
+
+        # bf16 greedy decoding on random weights flips near-ties; fp32 pins the tokens exactly.
+        if dtype == torch.float32:
+            greedy = rollout.generate(request, SamplingConfig(max_new_tokens=max_new_tokens, temperature=0))
+            for row, prompt in enumerate(prompts):
+                expected = _solo_greedy(model, prompt, max_new_tokens)
+                assert greedy.input_ids[row, width:].tolist() == expected, f"row {row}"
+
+
+@pytest.mark.parametrize("use_segki", [False, True])
+@pytest.mark.parametrize("padded_first", [False, True])
+def test_padded_and_unpadded_batches_share_one_graph(use_segki, padded_first):
+    """A padded batch replays the graph an unpadded batch of the same shape captured, and the reverse, and each
+    still decodes every row as it would alone."""
+    device = _require_graph_accelerator()
+    # segKI's decode kernels serve bf16 only.
+    model = _tiny_qwen3_5(device, torch.bfloat16 if use_segki else torch.float32)
+    rollout = _graph_only_rollout(model, use_segki)
+    torch.manual_seed(2)
+    padded = [torch.randint(1, 128, (length, )).tolist() for length in (8, 3, 6)]
+    unpadded = [torch.randint(1, 128, (8, )).tolist() for _ in range(3)]
+    batches = [padded, unpadded] if padded_first else [unpadded, padded]
+    sampling = SamplingConfig(max_new_tokens=5, temperature=0)
+
+    graphs = []
+    with torch.no_grad():
+        for prompts in batches:
+            prompt_ids, prompt_attn = _left_pad(prompts, device)
+            output = rollout.generate(RolloutRequest(prompt_ids, prompt_attn), sampling)
+            graphs.append(rollout._static_graph_state.graph)
+            # Greedy decoding picks a token even from NaN logits, so check the values too.
+            _assert_log_probs_match_solo(model, prompts, output, temperature=1.0)
+            if not use_segki:
+                # bf16 greedy decoding on random weights flips near-ties; check tokens only in fp32.
+                for row, prompt in enumerate(prompts):
+                    assert output.input_ids[row, 8:].tolist() == _solo_greedy(model, prompt, 5), f"row {row}"
+    assert graphs[0] is graphs[1]
+
+
+def test_left_padded_graph_rows_end_at_eos_as_eager():
+    """Rows of different lengths reach EOS at different steps; the graph path ends, pads and reports them as the
+    eager path does. Sampling keeps the same layout."""
+    device = _require_graph_accelerator()
+    model = _tiny_qwen3_5(device, torch.float32)
+    torch.manual_seed(3)
+    prompts = [torch.randint(1, 128, (length, )).tolist() for length in (7, 2, 5, 4)]
+    prompt_ids, prompt_attn = _left_pad(prompts, device)
+    width, max_new_tokens = prompt_ids.shape[1], 8
+    request = RolloutRequest(prompt_ids, prompt_attn)
+    greedy = SamplingConfig(max_new_tokens=max_new_tokens, temperature=0)
+
+    with torch.no_grad():
+        # Take as EOS a token row 0 generates mid-response, so rows finish at different steps or not at all.
+        free_running = [_solo_greedy(model, prompt, max_new_tokens) for prompt in prompts]
+        eos = free_running[0][2]
+        eager = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=eos),
+                                    HybridEngineRolloutConfig(return_log_probs=True)).generate(request, greedy)
+        graph_rollout = _graph_only_rollout(model, use_segki=False, eos_token_id=eos)
+        graph = graph_rollout.generate(request, greedy)
+        assert len(set(eager.response_lengths.tolist())) > 1
+        assert torch.equal(graph.input_ids, eager.input_ids)
+        assert torch.equal(graph.attention_mask, eager.attention_mask)
+        assert torch.equal(graph.response_lengths, eager.response_lengths)
+        assert torch.equal(graph.finish_reasons, eager.finish_reasons)
+        torch.testing.assert_close(graph.rollout_log_probs, eager.rollout_log_probs, atol=1e-3, rtol=0)
+
+        torch.manual_seed(4)
+        sampled = graph_rollout.generate(request, SamplingConfig(max_new_tokens=max_new_tokens, temperature=0.8))
+        assert torch.equal(sampled.input_ids[:, :width], prompt_ids)
+        assert torch.equal(sampled.attention_mask[:, :width], prompt_attn)
+        response_attn = sampled.attention_mask[:, width:]
+        assert torch.equal(response_attn.sum(dim=1), sampled.response_lengths)
+
+
+@pytest.mark.parametrize("ignores_padding", [True, False])
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_padded_hybrid_repetition_penalty_needs_padding_aware_hf(mock_get_accelerator, ignores_padding, monkeypatch):
+    """Without padding-aware HF, generate() penalizes the pad token as a prompt token; the compacted graph layout
+    holds no pad token, so such a batch takes generate()."""
+    mock_get_accelerator.return_value.is_graph_capture_supported.return_value = True
+    monkeypatch.setattr(HybridEngineRollout, "_repetition_penalty_ignores_padding",
+                        staticmethod(lambda: ignores_padding))
+    engine = _make_engine()
+    engine.module.config = SimpleNamespace(layer_types=["linear_attention", "full_attention"])
+    engine.module.generation_config = SimpleNamespace(repetition_penalty=1.2)
+    engine.module.generate.return_value = torch.tensor([[0, 4, 5, 6], [3, 4, 5, 6]])
+    rollout = HybridEngineRollout(engine, _make_tokenizer(), cfg=HybridEngineRolloutConfig(use_graph_capture=True))
+    rollout._generate_graph = MagicMock(return_value=(torch.tensor([[0, 4, 5, 6], [3, 4, 5, 6]]), None))
+    request = RolloutRequest(torch.tensor([[0, 4], [3, 4]]), torch.tensor([[0, 1], [1, 1]]))
+
+    rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0))
+
+    assert rollout._generate_graph.called == ignores_padding
+    assert engine.module.generate.called != ignores_padding
+
+
+def test_graph_rejects_an_empty_prompt_row():
+    """A row with no prompt token has nothing to start decoding from."""
+    device = _require_graph_accelerator()
+    model = _tiny_qwen3_5(device, torch.float32)
+    rollout = _graph_only_rollout(model, use_segki=False)
+    prompt_ids, prompt_attn = _left_pad([[5, 6, 7], [8]], device)
+    prompt_attn[1] = 0
+    with pytest.raises(ValueError, match="at least one token"):
+        rollout.generate(RolloutRequest(prompt_ids, prompt_attn), SamplingConfig(max_new_tokens=3, temperature=0))
